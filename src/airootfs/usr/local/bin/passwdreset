@@ -1,0 +1,360 @@
+#!/usr/bin/env python3
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox, scrolledtext
+import subprocess
+import os
+import shutil
+import json
+from pathlib import Path
+
+# Configuration
+MOUNT_POINT_BASE = "/tmp/win_rescue_mount"
+
+class RescueToolGUI:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("LinuxPE Windows Rescue Tool (Mount + chntpw)")
+        self.root.geometry("900x700")
+
+        # Application State Variables
+        self.sam_file_path = tk.StringVar()
+        self.selected_user = tk.StringVar()
+        self.selected_rid = tk.StringVar()
+        self.current_mount_point = None
+        self.selected_partition_dev = None
+
+        # Check dependencies
+        self._check_dependencies()
+        self._create_layout()
+        self._check_root()
+        
+        # Initial scan
+        self.scan_drives()
+
+    def _check_dependencies(self):
+        deps = ["chntpw", "lsblk", "mount", "umount"]
+        missing = [d for d in deps if not shutil.which(d)]
+        if missing:
+            messagebox.showerror("Error", f"Missing dependencies: {', '.join(missing)}.\nPlease install them (e.g., sudo apt install chntpw).")
+            self.root.destroy()
+
+    def _check_root(self):
+        if os.geteuid() != 0:
+            messagebox.showwarning("Permission Warning", "Script is NOT running as root.\nMounting drives and editing SAM files will fail.\nPlease run with: sudo python3 script.py")
+
+    def _create_layout(self):
+        # === TOP SECTION: DRIVE MANAGER ===
+        drive_frame = tk.LabelFrame(self.root, text="Step 1: Mount Windows Partition", padx=5, pady=5, bg="#f0f0f0")
+        drive_frame.pack(fill="x", padx=10, pady=5)
+
+        # Drive Treeview
+        cols = ("device", "label", "fstype", "size", "mountpoint")
+        self.drive_tree = ttk.Treeview(drive_frame, columns=cols, show="headings", height=5)
+        self.drive_tree.heading("device", text="Device")
+        self.drive_tree.heading("label", text="Label")
+        self.drive_tree.heading("fstype", text="Filesystem")
+        self.drive_tree.heading("size", text="Size")
+        self.drive_tree.heading("mountpoint", text="Current Mount")
+        
+        self.drive_tree.column("device", width=100)
+        self.drive_tree.column("label", width=150)
+        self.drive_tree.column("fstype", width=80)
+        self.drive_tree.column("size", width=80)
+        self.drive_tree.bind("<<TreeviewSelect>>", self.on_drive_select)
+        self.drive_tree.pack(fill="x", side="top", padx=5, pady=5)
+
+        # Drive Buttons
+        btn_frame = tk.Frame(drive_frame, bg="#f0f0f0")
+        btn_frame.pack(fill="x", padx=5, pady=5)
+        
+        tk.Button(btn_frame, text="↻ Scan Drives", command=self.scan_drives).pack(side="left", padx=5)
+        self.btn_mount = tk.Button(btn_frame, text="Mount Selected (RW)", command=self.mount_partition, state="disabled", bg="#d9ffd9")
+        self.btn_mount.pack(side="left", padx=5)
+        self.btn_unmount = tk.Button(btn_frame, text="Unmount", command=self.unmount_partition, state="disabled")
+        self.btn_unmount.pack(side="left", padx=5)
+        
+        tk.Label(btn_frame, text=" | ", bg="#f0f0f0").pack(side="left")
+        
+        self.btn_fix = tk.Button(btn_frame, text="Fix/Force Mount (ntfsfix)", command=self.run_ntfsfix, state="disabled", bg="#ffcccc")
+        self.btn_fix.pack(side="left", padx=5)
+        tk.Label(btn_frame, text="(Use if Windows was hibernated)", font=("Arial", 8), bg="#f0f0f0").pack(side="left")
+
+        # === MIDDLE SECTION: SAM FILE ===
+        sam_frame = tk.LabelFrame(self.root, text="Step 2: Locate SAM Database", padx=5, pady=5)
+        sam_frame.pack(fill="x", padx=10, pady=5)
+
+        tk.Entry(sam_frame, textvariable=self.sam_file_path, width=60).pack(side="left", padx=5)
+        tk.Button(sam_frame, text="Browse...", command=self.browse_file).pack(side="left")
+        tk.Button(sam_frame, text="Load Users", command=self.load_users, bg="#dddddd").pack(side="left", padx=10)
+
+        # === BOTTOM SECTION: USER MANAGEMENT ===
+        user_frame = tk.LabelFrame(self.root, text="Step 3: Modify User Accounts", padx=5, pady=5)
+        user_frame.pack(fill="both", expand=True, padx=10, pady=5)
+
+        # Split into List and Actions
+        content_pane = tk.PanedWindow(user_frame, orient="horizontal")
+        content_pane.pack(fill="both", expand=True)
+
+        # Left: Tree
+        list_container = tk.Frame(content_pane)
+        ucols = ("rid", "username", "admin", "lock")
+        self.user_tree = ttk.Treeview(list_container, columns=ucols, show="headings", selectmode="browse")
+        self.user_tree.heading("rid", text="RID")
+        self.user_tree.heading("username", text="Username")
+        self.user_tree.heading("admin", text="Admin")
+        self.user_tree.heading("lock", text="Lock Status")
+        self.user_tree.column("rid", width=60)
+        self.user_tree.column("username", width=150)
+        self.user_tree.bind("<<TreeviewSelect>>", self.on_user_select)
+        
+        scroll = ttk.Scrollbar(list_container, orient="vertical", command=self.user_tree.yview)
+        self.user_tree.configure(yscrollcommand=scroll.set)
+        
+        self.user_tree.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        content_pane.add(list_container, width=500)
+
+        # Right: Actions & Logs
+        action_container = tk.Frame(content_pane, padx=10)
+        
+        tk.Label(action_container, text="Actions:", font=("Arial", 10, "bold")).pack(anchor="w", pady=5)
+        self.btn_blank = tk.Button(action_container, text="1. Clear/Blank Password", command=lambda: self.perform_action("1"), state="disabled", width=25)
+        self.btn_blank.pack(anchor="w", pady=2)
+        
+        self.btn_unlock = tk.Button(action_container, text="2. Unlock Account", command=lambda: self.perform_action("2"), state="disabled", width=25)
+        self.btn_unlock.pack(anchor="w", pady=2)
+        
+        self.btn_promote = tk.Button(action_container, text="3. Promote to Admin", command=lambda: self.perform_action("3"), state="disabled", width=25)
+        self.btn_promote.pack(anchor="w", pady=2)
+
+        tk.Label(action_container, text="Log:", font=("Arial", 10, "bold")).pack(anchor="w", pady=(10, 5))
+        self.log_text = scrolledtext.ScrolledText(action_container, height=10, state="disabled", font=("Courier", 8))
+        self.log_text.pack(fill="both", expand=True)
+        
+        content_pane.add(action_container)
+
+    def log(self, message, color="black"):
+        self.log_text.config(state="normal")
+        self.log_text.insert(tk.END, f"> {message}\n", (color,))
+        self.log_text.tag_config(color, foreground=color)
+        self.log_text.see(tk.END)
+        self.log_text.config(state="disabled")
+
+    # ================= DRIVE LOGIC =================
+
+    def scan_drives(self):
+        self.drive_tree.delete(*self.drive_tree.get_children())
+        self.log("Scanning block devices...")
+        try:
+            # Get JSON output from lsblk
+            cmd = ["lsblk", "-J", "-f", "-o", "NAME,FSTYPE,LABEL,MOUNTPOINT,SIZE,PATH"]
+            output = subprocess.check_output(cmd, text=True)
+            data = json.loads(output)
+            
+            def parse_device(dev):
+                # Recursively look for partitions
+                if "children" in dev:
+                    for child in dev["children"]:
+                        parse_device(child)
+                
+                # We are interested in partitions with FSTYPE usually (ntfs, vfat, exfat)
+                # But we list everything to be safe
+                if dev.get("fstype"):
+                    vals = (
+                        dev.get("path") or f"/dev/{dev['name']}",
+                        dev.get("label") or "N/A",
+                        dev.get("fstype"),
+                        dev.get("size"),
+                        dev.get("mountpoint") or ""
+                    )
+                    self.drive_tree.insert("", "end", values=vals)
+
+            for device in data.get("blockdevices", []):
+                parse_device(device)
+
+        except Exception as e:
+            self.log(f"Scan failed: {e}", "red")
+
+    def on_drive_select(self, event):
+        sel = self.drive_tree.selection()
+        if not sel: return
+        item = self.drive_tree.item(sel)
+        
+        dev_path = item['values'][0]
+        mountpoint = item['values'][4]
+        
+        self.selected_partition_dev = dev_path
+        
+        if mountpoint:
+            self.btn_mount.config(state="disabled", text="Already Mounted")
+            self.btn_unmount.config(state="normal")
+            self.btn_fix.config(state="disabled")
+            # If already mounted, check for SAM immediately
+            self.find_sam_in_mount(mountpoint)
+        else:
+            self.btn_mount.config(state="normal", text="Mount Selected (RW)")
+            self.btn_unmount.config(state="disabled")
+            self.btn_fix.config(state="normal") # Enable fix if not mounted
+
+    def mount_partition(self):
+        dev = self.selected_partition_dev
+        if not dev: return
+
+        if not os.path.exists(MOUNT_POINT_BASE):
+            os.makedirs(MOUNT_POINT_BASE, exist_ok=True)
+        
+        self.log(f"Attempting to mount {dev} to {MOUNT_POINT_BASE}...")
+        
+        try:
+            # Try standard mount
+            cmd = ["mount", dev, MOUNT_POINT_BASE]
+            subprocess.check_call(cmd)
+            self.log("Mount successful.", "green")
+            self.current_mount_point = MOUNT_POINT_BASE
+            self.scan_drives() # Refresh list
+            self.find_sam_in_mount(MOUNT_POINT_BASE)
+        except subprocess.CalledProcessError as e:
+            self.log("Mount failed. If this is Windows, it might be hibernated/fast-startup locked.", "red")
+            self.log("Try the 'Fix/Force Mount' button to remove hibernation flag.", "orange")
+            messagebox.showerror("Mount Failed", "Could not mount drive.\n\nOutput:\n" + str(e))
+
+    def run_ntfsfix(self):
+        dev = self.selected_partition_dev
+        if not dev: return
+        
+        if messagebox.askyesno("Warning", f"Run ntfsfix on {dev}?\nThis clears the hibernation flag to allow Read/Write access.\nOnly do this if you cannot shut down Windows properly."):
+            try:
+                self.log(f"Running ntfsfix -d {dev}...")
+                subprocess.check_output(["ntfsfix", "-d", dev], stderr=subprocess.STDOUT)
+                self.log("ntfsfix completed. Try mounting again.", "green")
+            except subprocess.CalledProcessError as e:
+                self.log(f"ntfsfix failed: {e.output}", "red")
+
+    def unmount_partition(self):
+        # Unmount whatever is at the mount point or the selected drive
+        target = self.current_mount_point or self.selected_partition_dev
+        if not target: return
+
+        try:
+            subprocess.check_call(["umount", MOUNT_POINT_BASE])
+            self.log("Unmounted successfully.", "blue")
+            self.current_mount_point = None
+            self.scan_drives()
+            # Clear UI
+            self.sam_file_path.set("")
+            self.user_tree.delete(*self.user_tree.get_children())
+        except Exception as e:
+            self.log(f"Unmount failed: {e}", "red")
+
+    def find_sam_in_mount(self, mount_point):
+        # Case-insensitive search for Windows/System32/config/SAM
+        # We do this by walking because Linux is case-sensitive
+        
+        self.log(f"Searching for SAM in {mount_point}...")
+        
+        # Heuristic path builder
+        possible_roots = ["Windows", "WINDOWS", "windows"]
+        found_sam = None
+        
+        for root_name in possible_roots:
+            p = Path(mount_point) / root_name / "System32" / "config" / "SAM"
+            if p.exists():
+                found_sam = str(p)
+                break
+            
+            # Lowercase fallback check
+            p_lower = Path(mount_point) / root_name / "system32" / "config" / "sam"
+            if p_lower.exists():
+                found_sam = str(p_lower)
+                break
+        
+        if found_sam:
+            self.sam_file_path.set(found_sam)
+            self.log(f"SAM file auto-detected: {found_sam}", "green")
+            self.load_users() # Auto load users if found
+        else:
+            self.log("Could not auto-detect SAM file. Please browse manually.", "orange")
+
+    def browse_file(self):
+        start_dir = self.current_mount_point if self.current_mount_point else "/"
+        filename = filedialog.askopenfilename(initialdir=start_dir, title="Select SAM File", filetypes=[("SAM File", "*"), ("All Files", "*.*")])
+        if filename:
+            self.sam_file_path.set(filename)
+
+    # ================= CHNTPW LOGIC =================
+
+    def load_users(self):
+        path = self.sam_file_path.get()
+        if not path or not os.path.exists(path):
+            messagebox.showerror("Error", "File path invalid.")
+            return
+
+        self.user_tree.delete(*self.user_tree.get_children())
+        self.log("Reading user database...")
+        self.root.update()
+
+        try:
+            cmd = ["chntpw", "-l", path]
+            result = subprocess.check_output(cmd, stderr=subprocess.STDOUT, text=True)
+            
+            lines = result.splitlines()
+            for line in lines:
+                # Basic parsing of chntpw output
+                if line.strip().startswith("|") and "Username" not in line and "-----" not in line:
+                    parts = line.split("|")
+                    if len(parts) >= 3:
+                        rid = parts[1].strip()
+                        username = parts[2].strip()
+                        admin_flag = parts[3].strip() if len(parts) > 3 else ""
+                        lock_flag = parts[4].strip() if len(parts) > 4 else ""
+                        self.user_tree.insert("", "end", values=(rid, username, admin_flag, lock_flag))
+            self.log("Users loaded.", "green")
+        except Exception as e:
+            self.log(f"Error loading users: {e}", "red")
+
+    def on_user_select(self, event):
+        sel = self.user_tree.selection()
+        if sel:
+            item = self.user_tree.item(sel)
+            self.selected_rid.set(item['values'][0])
+            self.selected_user.set(item['values'][1])
+            self.btn_blank.config(state="normal")
+            self.btn_unlock.config(state="normal")
+            self.btn_promote.config(state="normal")
+        else:
+            self.btn_blank.config(state="disabled")
+            self.btn_unlock.config(state="disabled")
+            self.btn_promote.config(state="disabled")
+
+    def perform_action(self, action_code):
+        user = self.selected_user.get()
+        rid = self.selected_rid.get()
+        path = self.sam_file_path.get()
+        
+        map_name = {"1": "Blank Password", "2": "Unlock", "3": "Promote Admin"}
+        action_name = map_name.get(action_code, "Unknown")
+
+        if not messagebox.askyesno("Confirm", f"Apply '{action_name}' to user '{user}'?"):
+            return
+
+        try:
+            # chntpw interactive input: <action> -> q (quit) -> y (save)
+            input_seq = f"{action_code}\nq\ny\n"
+            cmd = ["chntpw", "-u", f"0x{rid}", path]
+            
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            out, err = proc.communicate(input=input_seq)
+            
+            if "Write hive files? (y/n) [n] : q" in out or "Hives that have changed:" in out:
+                self.log(f"Action '{action_name}' successful.", "green")
+            else:
+                self.log(f"Action might have failed. Output:\n{out}", "orange")
+            
+            self.load_users() # Refresh
+        except Exception as e:
+            self.log(f"Error executing action: {e}", "red")
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = RescueToolGUI(root)
+    root.mainloop()
